@@ -1,0 +1,1762 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <title>ObraCheck — Control Horario de Obras</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script src="https://unpkg.com/lucide@latest"></script>
+  <!-- Firebase Compat SDKs (App + Firestore) para despliegue directo sin bundler -->
+  <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-app-compat.js"></script>
+  <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore-compat.js"></script>
+  <!-- jsPDF + AutoTable para exportación real a PDF -->
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf-autotable/3.8.2/jspdf.plugin.autotable.min.js"></script>
+  <style>
+    @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap');
+    body { font-family: 'Inter', sans-serif; -webkit-tap-highlight-color: transparent; }
+    .tabular-nums { font-variant-numeric: tabular-nums; }
+  </style>
+</head>
+<body class="bg-slate-100 text-slate-900 min-h-screen flex flex-col">
+
+  <!-- Barra superior mínima de estado de conexión -->
+  <header class="bg-slate-900 text-white px-4 py-2.5 flex items-center justify-between text-xs sticky top-0 z-40 shadow">
+    <div class="flex items-center gap-2 font-bold tracking-tight text-sm">
+      <i data-lucide="hard-hat" class="w-4 h-4 text-amber-400"></i>
+      <span>ObraCheck</span>
+    </div>
+    <div class="flex items-center gap-2">
+      <span id="firebaseBadge" class="px-2 py-0.5 rounded-full text-[11px] font-medium bg-amber-500/20 text-amber-300 border border-amber-500/30">
+        Modo Local (Sin Firebase)
+      </span>
+      <button onclick="openFirebaseModal()" class="p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300" title="Configurar Firebase">
+        <i data-lucide="database" class="w-3.5 h-3.5"></i>
+      </button>
+    </div>
+  </header>
+
+  <!-- CONTENEDOR PRINCIPAL -->
+  <main id="app" class="flex-1 flex flex-col"></main>
+
+  <!-- MODAL GENÉRICO -->
+  <div id="modalRoot" class="fixed inset-0 bg-slate-900/60 backdrop-blur-xs z-50 hidden items-center justify-center p-4">
+    <div id="modalBox" class="bg-white rounded-2xl shadow-2xl max-w-md w-full overflow-hidden border border-slate-200"></div>
+  </div>
+
+  <!-- TOAST -->
+  <div id="toast" class="fixed bottom-5 left-1/2 -translate-x-1/2 bg-slate-900 text-white text-xs font-medium px-4 py-2.5 rounded-full shadow-lg z-50 hidden items-center gap-2"></div>
+
+  <script>
+    // =========================================================================
+    // 1. CONFIGURACIÓN FIREBASE & ESTADO PERSISTENTE
+    // =========================================================================
+    const STORAGE_KEY = 'obracheck_v1_state';
+    const FB_CONFIG_KEY = 'obracheck_v1_firebase_cfg';
+    const DEVICE_UUID_KEY = 'obracheck_device_uuid';
+
+    let db = null;
+    let isFirebaseReady = false;
+    let watchId = null;
+    let chronoInterval = null;
+    let currentGeo = { lat: null, lng: null, accuracy: null, error: null };
+    let geofenceAlertShownForShiftId = null;
+
+    function getOrCreateDeviceId() {
+      let id = localStorage.getItem(DEVICE_UUID_KEY);
+      if (!id) {
+        id = 'DEV-' + ([1e7]+-1e3+-4e3+-8e3+-1e11).replace(/[018]/g, c =>
+          (c ^ crypto.getRandomValues(new Uint8Array(1))[0] & 15 >> c / 4).toString(16)
+        ).slice(0, 12).toUpperCase();
+        localStorage.setItem(DEVICE_UUID_KEY, id);
+      }
+      return id;
+    }
+
+    function getDeviceFingerprint() {
+      const ua = navigator.userAgent;
+      let os = 'Dispositivo';
+      if (/Android/i.test(ua)) os = 'Android';
+      else if (/iPhone|iPad/i.test(ua)) os = 'iOS';
+      else if (/Windows/i.test(ua)) os = 'Windows';
+      else if (/Mac/i.test(ua)) os = 'Mac';
+      let browser = 'Navegador';
+      if (/Chrome/i.test(ua) && !/Edg/i.test(ua)) browser = 'Chrome';
+      else if (/Safari/i.test(ua) && !/Chrome/i.test(ua)) browser = 'Safari';
+      else if (/Firefox/i.test(ua)) browser = 'Firefox';
+      else if (/Edg/i.test(ua)) browser = 'Edge';
+      return `${os} · ${browser} (${window.screen.width}x${window.screen.height})`;
+    }
+
+    const THIS_DEVICE_ID = getOrCreateDeviceId();
+    const THIS_DEVICE_INFO = getDeviceFingerprint();
+
+    const defaultState = {
+      adminPassword: 'admin',
+      companyName: 'Construcciones y Reformas S.L.',
+      adminWhatsapp: '34600000000',
+      works: [
+        {
+          id: 'w1',
+          name: 'Residencial Las Rozas Fase II',
+          address: 'Calle Camilo José Cela 18, Las Rozas de Madrid',
+          lat: 40.5038,
+          lng: -3.8902,
+          radius: 150,
+          status: 'active',
+          createdAt: '2026-10-01'
+        },
+        {
+          id: 'w2',
+          name: 'Reforma Local Comercial Gran Vía',
+          address: 'Calle Gran Vía 42, Madrid',
+          lat: 40.4203,
+          lng: -3.7058,
+          radius: 120,
+          status: 'active',
+          createdAt: '2026-11-12'
+        }
+      ],
+      workers: [
+        {
+          id: 'u1',
+          name: 'Carlos Mendoza',
+          phone: '600111222',
+          password: '1234',
+          role: 'Oficial 1ª Albañil',
+          workId: 'w1',
+          active: true,
+          authorizedDeviceId: null,
+          deviceInfo: null,
+          pendingDeviceReset: false
+        },
+        {
+          id: 'u2',
+          name: 'Javier Ortega',
+          phone: '600333444',
+          password: '1234',
+          role: 'Encargado de Obra',
+          workId: 'w1',
+          active: true,
+          authorizedDeviceId: null,
+          deviceInfo: null,
+          pendingDeviceReset: false
+        }
+      ],
+      shifts: [],
+      incidents: []
+    };
+
+    let state = loadState();
+    let session = {
+      view: 'home', // 'home' | 'admin-login' | 'worker-login' | 'admin' | 'worker'
+      adminTab: 'live', // 'live' | 'workers' | 'works' | 'records' | 'settings'
+      workerTab: 'clock', // 'clock' | 'history' | 'profile'
+      workerId: null
+    };
+
+    function loadState() {
+      try {
+        const raw = localStorage.getItem(STORAGE_KEY);
+        if (raw) return { ...defaultState, ...JSON.parse(raw) };
+      } catch (e) {}
+      return JSON.parse(JSON.stringify(defaultState));
+    }
+
+    async function saveState() {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+      if (isFirebaseReady && db) {
+        try {
+          await db.collection('app_state').doc('main').set(state);
+        } catch (err) {
+          console.error('Error sincronizando con Firebase:', err);
+        }
+      }
+    }
+
+    function initFirebaseFromStorage() {
+      const cfgRaw = localStorage.getItem(FB_CONFIG_KEY);
+      if (!cfgRaw) return;
+      try {
+        const cfg = JSON.parse(cfgRaw);
+        if (!cfg.apiKey || !cfg.projectId) return;
+        if (!firebase.apps.length) {
+          firebase.initializeApp(cfg);
+        }
+        db = firebase.firestore();
+        isFirebaseReady = true;
+        const badge = document.getElementById('firebaseBadge');
+        badge.textContent = 'Firebase Conectado';
+        badge.className = 'px-2 py-0.5 rounded-full text-[11px] font-medium bg-emerald-500/20 text-emerald-300 border border-emerald-500/30';
+
+        // Escucha en tiempo real
+        db.collection('app_state').doc('main').onSnapshot((doc) => {
+          if (doc.exists) {
+            state = { ...defaultState, ...doc.data() };
+            localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+            render();
+          } else {
+            db.collection('app_state').doc('main').set(state);
+          }
+        });
+      } catch (e) {
+        console.error('Error inicializando Firebase:', e);
+      }
+    }
+
+    // =========================================================================
+    // 2. UTILIDADES DE GEOLOCALIZACIÓN, DISTANCIA Y FORMATO
+    // =========================================================================
+    function haversineMeters(lat1, lon1, lat2, lon2) {
+      if (lat1 == null || lon1 == null || lat2 == null || lon2 == null) return null;
+      const R = 6371000;
+      const dLat = (lat2 - lat1) * Math.PI / 180;
+      const dLon = (lon2 - lon1) * Math.PI / 180;
+      const a = Math.sin(dLat/2) * Math.sin(dLat/2) +
+                Math.cos(lat1 * Math.PI / 180) * Math.cos(lat2 * Math.PI / 180) *
+                Math.sin(dLon/2) * Math.sin(dLon/2);
+      const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1-a));
+      return Math.round(R * c);
+    }
+
+    function formatDuration(ms) {
+      const totalSec = Math.max(0, Math.floor(ms / 1000));
+      const h = String(Math.floor(totalSec / 3600)).padStart(2, '0');
+      const m = String(Math.floor((totalSec % 3600) / 60)).padStart(2, '0');
+      const s = String(totalSec % 60).padStart(2, '0');
+      return `${h}:${m}:${s}`;
+    }
+
+    function formatTime(iso) {
+      if (!iso) return '--:--';
+      const d = new Date(iso);
+      return d.toLocaleTimeString('es-ES', { hour: '2-digit', minute: '2-digit' });
+    }
+
+    function formatDate(iso) {
+      if (!iso) return '';
+      const d = new Date(iso);
+      return d.toLocaleDateString('es-ES', { day: '2-digit', month: '2-digit', year: 'numeric' });
+    }
+
+    function todayISO() {
+      return new Date().toISOString().slice(0, 10);
+    }
+
+    function showToast(msg, type = 'info') {
+      const el = document.getElementById('toast');
+      el.textContent = msg;
+      el.classList.remove('hidden', 'bg-slate-900', 'bg-red-600', 'bg-emerald-600');
+      el.classList.add('flex', type === 'error' ? 'bg-red-600' : type === 'success' ? 'bg-emerald-600' : 'bg-slate-900');
+      clearTimeout(el._t);
+      el._t = setTimeout(() => el.classList.add('hidden'), 3500);
+    }
+
+    function openModal(html) {
+      document.getElementById('modalBox').innerHTML = html;
+      const root = document.getElementById('modalRoot');
+      root.classList.remove('hidden');
+      root.classList.add('flex');
+      lucide.createIcons();
+    }
+
+    function closeModal() {
+      const root = document.getElementById('modalRoot');
+      root.classList.add('hidden');
+      root.classList.remove('flex');
+    }
+
+    function startGeolocationWatch() {
+      if (!('geolocation' in navigator)) {
+        currentGeo.error = 'Navegador sin soporte GPS';
+        return;
+      }
+      if (watchId !== null) return;
+      watchId = navigator.geolocation.watchPosition(
+        (pos) => {
+          currentGeo = {
+            lat: pos.coords.latitude,
+            lng: pos.coords.longitude,
+            accuracy: Math.round(pos.coords.accuracy),
+            error: null
+          };
+          checkActiveShiftGeofence();
+          if (session.view === 'worker') render();
+        },
+        (err) => {
+          currentGeo.error = err.code === 1 ? 'Permiso de ubicación denegado' : 'Señal GPS no disponible';
+          if (session.view === 'worker') render();
+        },
+        { enableHighAccuracy: true, maximumAge: 5000, timeout: 10000 }
+      );
+    }
+
+    // =========================================================================
+    // 3. LÓGICA DE GEOFENCE Y AVISO WHATSAPP (OPCIÓN 1 - wa.me)
+    // =========================================================================
+    function checkActiveShiftGeofence() {
+      if (session.view !== 'worker' || !session.workerId) return;
+      const worker = state.workers.find(w => w.id === session.workerId);
+      if (!worker) return;
+      const activeShift = state.shifts.find(s => s.workerId === worker.id && !s.endTime);
+      if (!activeShift || activeShift.pausedAt) return;
+
+      const work = state.works.find(w => w.id === activeShift.workId);
+      if (!work || work.lat == null || currentGeo.lat == null) return;
+
+      const dist = haversineMeters(currentGeo.lat, currentGeo.lng, work.lat, work.lng);
+      if (dist !== null && dist > work.radius) {
+        triggerGeofenceExit(worker, work, activeShift, dist);
+      }
+    }
+
+    function triggerGeofenceExit(worker, work, shift, distanceMeters) {
+      if (geofenceAlertShownForShiftId === shift.id && shift.pausedAt) return;
+      geofenceAlertShownForShiftId = shift.id;
+
+      // Pausar cronómetro automáticamente
+      shift.pausedAt = new Date().toISOString();
+      shift.pauseReason = `Salida de perímetro (${distanceMeters} m)`;
+      saveState();
+
+      const nowStr = formatTime(shift.pausedAt);
+      const cleanPhone = (state.adminWhatsapp || '').replace(/[^0-9]/g, '');
+      const waText = `Aviso de salida de obra: ${worker.name} se ha alejado del perímetro asignado (${work.name}, a ${distanceMeters} m) a las ${nowStr}. Cronómetro pausado/pendiente de confirmar salida.`;
+      const waUrl = `https://wa.me/${cleanPhone}?text=${encodeURIComponent(waText)}`;
+
+      openModal(`
+        <div class="p-6">
+          <div class="w-12 h-12 rounded-full bg-amber-100 text-amber-600 flex items-center justify-center mb-4">
+            <i data-lucide="map-pin-off" class="w-6 h-6"></i>
+          </div>
+          <h3 class="text-lg font-bold text-slate-900">Saliendo de obra</h3>
+          <p class="text-sm text-slate-600 mt-1">
+            Has superado el radio permitido de <strong>${work.name}</strong> (distancia actual: <strong>${distanceMeters} m</strong> / máx. ${work.radius} m).
+          </p>
+          <div class="mt-3 p-3 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-900">
+            El cronómetro se ha <strong>pausado automáticamente</strong> a las <strong>${nowStr}</strong> para evitar que el turno quede abierto por olvido.
+          </div>
+
+          <div class="mt-4 space-y-2.5">
+            <a href="${waUrl}" target="_blank" rel="noopener"
+               class="w-full py-3 px-4 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-semibold text-sm flex items-center justify-center gap-2 shadow">
+              <i data-lucide="message-circle" class="w-4 h-4"></i>
+              Enviar aviso WhatsApp al empresario
+            </a>
+            <button onclick="confirmGeofenceClockOut('${shift.id}', ${distanceMeters})"
+               class="w-full py-3 px-4 rounded-xl bg-slate-900 hover:bg-slate-800 text-white font-semibold text-sm flex items-center justify-center gap-2">
+              <i data-lucide="log-out" class="w-4 h-4"></i>
+              Confirmar y cerrar salida ahora
+            </button>
+            <button onclick="resumeFromGeofencePause('${shift.id}')"
+               class="w-full py-2.5 px-4 rounded-xl border border-slate-300 hover:bg-slate-50 text-slate-700 font-medium text-xs">
+              Sigo trabajando (reanudar cronómetro)
+            </button>
+          </div>
+        </div>
+      `);
+      render();
+    }
+
+    function confirmGeofenceClockOut(shiftId, dist) {
+      const shift = state.shifts.find(s => s.id === shiftId);
+      if (!shift) return;
+      const endIso = shift.pausedAt || new Date().toISOString();
+      shift.endTime = endIso;
+      shift.endCoords = currentGeo.lat ? `${currentGeo.lat.toFixed(5)}, ${currentGeo.lng.toFixed(5)}` : 'Geofence auto';
+      shift.endDistance = dist;
+      shift.note = (shift.note ? shift.note + ' · ' : '') + 'Salida confirmada por geofence';
+      delete shift.pausedAt;
+      saveState();
+      closeModal();
+      showToast('Salida de jornada registrada correctamente', 'success');
+      render();
+    }
+
+    function resumeFromGeofencePause(shiftId) {
+      const shift = state.shifts.find(s => s.id === shiftId);
+      if (!shift || !shift.pausedAt) return;
+      const pausedMs = Date.now() - new Date(shift.pausedAt).getTime();
+      shift.accumulatedPauseMs = (shift.accumulatedPauseMs || 0) + pausedMs;
+      delete shift.pausedAt;
+      geofenceAlertShownForShiftId = null;
+      saveState();
+      closeModal();
+      showToast('Cronómetro reanudado', 'info');
+      render();
+    }
+
+    // =========================================================================
+    // 4. VISTAS PRINCIPALES
+    // =========================================================================
+    function render() {
+      const root = document.getElementById('app');
+      if (session.view === 'home') root.innerHTML = renderHome();
+      else if (session.view === 'admin-login') root.innerHTML = renderAdminLogin();
+      else if (session.view === 'worker-login') root.innerHTML = renderWorkerLogin();
+      else if (session.view === 'admin') root.innerHTML = renderAdminDashboard();
+      else if (session.view === 'worker') root.innerHTML = renderWorkerDashboard();
+      lucide.createIcons();
+    }
+
+    // --- PANTALLA INICIAL: SOLO DOS BOTONES ---
+    function renderHome() {
+      return `
+        <div class="flex-1 flex flex-col items-center justify-center p-6 max-w-md mx-auto w-full">
+          <div class="text-center mb-8">
+            <div class="w-16 h-16 rounded-2xl bg-slate-900 text-amber-400 flex items-center justify-center mx-auto mb-4 shadow-lg">
+              <i data-lucide="hard-hat" class="w-9 h-9"></i>
+            </div>
+            <h1 class="text-2xl font-extrabold text-slate-900 tracking-tight">${state.companyName}</h1>
+            <p class="text-sm text-slate-500 mt-1">Control horario y geolocalización en obra</p>
+          </div>
+
+          <div class="w-full space-y-4">
+            <button onclick="goToWorkerLogin()"
+              class="w-full py-6 px-6 rounded-2xl bg-amber-500 hover:bg-amber-600 active:scale-[0.99] text-slate-950 font-extrabold text-lg shadow-lg shadow-amber-500/20 flex items-center justify-between transition">
+              <div class="flex items-center gap-4">
+                <div class="w-12 h-12 rounded-xl bg-slate-950/10 flex items-center justify-center">
+                  <i data-lucide="user-check" class="w-6 h-6"></i>
+                </div>
+                <div class="text-left">
+                  <div>Empleado</div>
+                  <div class="text-xs font-medium text-slate-900/80">Fichar entrada o salida</div>
+                </div>
+              </div>
+              <i data-lucide="chevron-right" class="w-6 h-6"></i>
+            </button>
+
+            <button onclick="session.view='admin-login'; render();"
+              class="w-full py-6 px-6 rounded-2xl bg-slate-900 hover:bg-slate-800 active:scale-[0.99] text-white font-extrabold text-lg shadow-lg flex items-center justify-between transition">
+              <div class="flex items-center gap-4">
+                <div class="w-12 h-12 rounded-xl bg-white/10 flex items-center justify-center">
+                  <i data-lucide="shield-check" class="w-6 h-6 text-amber-400"></i>
+                </div>
+                <div class="text-left">
+                  <div>Administración</div>
+                  <div class="text-xs font-medium text-slate-400">Gestión de obras, personal e informes</div>
+                </div>
+              </div>
+              <i data-lucide="chevron-right" class="w-6 h-6 text-slate-400"></i>
+            </button>
+          </div>
+
+          <div class="mt-10 text-center text-[11px] text-slate-400">
+            ID Terminal: <span class="font-mono font-semibold text-slate-600">${THIS_DEVICE_ID}</span>
+          </div>
+        </div>
+      `;
+    }
+
+    function goToWorkerLogin() {
+      startGeolocationWatch();
+      session.view = 'worker-login';
+      render();
+    }
+
+    // --- LOGIN EMPRESARIO ---
+    function renderAdminLogin() {
+      return `
+        <div class="flex-1 flex flex-col justify-center p-6 max-w-md mx-auto w-full">
+          <button onclick="session.view='home'; render();" class="self-start mb-6 text-xs font-semibold text-slate-500 hover:text-slate-900 flex items-center gap-1">
+            <i data-lucide="arrow-left" class="w-4 h-4"></i> Volver
+          </button>
+          <div class="bg-white rounded-2xl p-6 shadow-sm border border-slate-200">
+            <div class="w-12 h-12 rounded-xl bg-slate-900 text-amber-400 flex items-center justify-center mb-4">
+              <i data-lucide="lock" class="w-6 h-6"></i>
+            </div>
+            <h2 class="text-xl font-bold text-slate-900">Acceso Administración</h2>
+            <p class="text-xs text-slate-500 mt-1">Introduce la contraseña de empresa para gestionar obras y trabajadores.</p>
+
+            <form onsubmit="handleAdminLogin(event)" class="mt-5 space-y-4">
+              <div>
+                <label class="block text-xs font-semibold text-slate-700 mb-1">Contraseña de administrador</label>
+                <input id="adminPassInput" type="password" required placeholder="••••••••"
+                  class="w-full px-4 py-3 rounded-xl border border-slate-300 focus:ring-2 focus:ring-slate-900 focus:outline-none text-sm" />
+              </div>
+              <button type="submit" class="w-full py-3.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-white font-bold text-sm">
+                Entrar al Panel
+              </button>
+            </form>
+          </div>
+        </div>
+      `;
+    }
+
+    function handleAdminLogin(e) {
+      e.preventDefault();
+      const val = document.getElementById('adminPassInput').value;
+      if (val === state.adminPassword) {
+        session.view = 'admin';
+        session.adminTab = 'live';
+        render();
+      } else {
+        showToast('Contraseña de administración incorrecta', 'error');
+      }
+    }
+
+    // --- LOGIN EMPLEADO CON VINCULACIÓN ESTRICTA DE DISPOSITIVO ---
+    function renderWorkerLogin() {
+      return `
+        <div class="flex-1 flex flex-col justify-center p-6 max-w-md mx-auto w-full">
+          <button onclick="session.view='home'; render();" class="self-start mb-6 text-xs font-semibold text-slate-500 hover:text-slate-900 flex items-center gap-1">
+            <i data-lucide="arrow-left" class="w-4 h-4"></i> Volver
+          </button>
+          <div class="bg-white rounded-2xl p-6 shadow-sm border border-slate-200">
+            <div class="w-12 h-12 rounded-xl bg-amber-100 text-amber-700 flex items-center justify-center mb-4">
+              <i data-lucide="smartphone" class="w-6 h-6"></i>
+            </div>
+            <h2 class="text-xl font-bold text-slate-900">Acceso Empleado</h2>
+            <p class="text-xs text-slate-500 mt-1">1 trabajador = 1 dispositivo autorizado. Al entrar por primera vez este móvil quedará vinculado a tu perfil.</p>
+
+            <form onsubmit="handleWorkerLogin(event)" class="mt-5 space-y-4">
+              <div>
+                <label class="block text-xs font-semibold text-slate-700 mb-1">Número de teléfono</label>
+                <input id="workerPhoneInput" type="tel" required placeholder="Ej: 600111222"
+                  class="w-full px-4 py-3 rounded-xl border border-slate-300 focus:ring-2 focus:ring-amber-500 focus:outline-none text-sm" />
+              </div>
+              <div>
+                <label class="block text-xs font-semibold text-slate-700 mb-1">Contraseña</label>
+                <input id="workerPassInput" type="password" required placeholder="Clave inicial: 1234"
+                  class="w-full px-4 py-3 rounded-xl border border-slate-300 focus:ring-2 focus:ring-amber-500 focus:outline-none text-sm" />
+              </div>
+              <button type="submit" class="w-full py-3.5 rounded-xl bg-amber-500 hover:bg-amber-600 text-slate-950 font-bold text-sm shadow">
+                Iniciar Sesión y Verificar Terminal
+              </button>
+            </form>
+
+            <div class="mt-4 pt-3 border-t border-slate-100 flex items-center justify-between text-[11px] text-slate-500">
+              <span>Terminal: <strong class="font-mono">${THIS_DEVICE_ID}</strong></span>
+              <span class="${currentGeo.lat ? 'text-emerald-600 font-semibold' : 'text-amber-600'}">
+                ${currentGeo.lat ? 'GPS Activo' : 'Solicitando GPS...'}
+              </span>
+            </div>
+          </div>
+        </div>
+      `;
+    }
+
+    function handleWorkerLogin(e) {
+      e.preventDefault();
+      const phone = document.getElementById('workerPhoneInput').value.trim().replace(/\s+/g, '');
+      const pass = document.getElementById('workerPassInput').value;
+
+      const worker = state.workers.find(w => w.phone === phone);
+      if (!worker) {
+        showToast('Teléfono no registrado en la empresa', 'error');
+        return;
+      }
+      if (!worker.active) {
+        showToast('Usuario desactivado. Contacta con administración.', 'error');
+        return;
+      }
+      if (worker.password !== pass) {
+        showToast('Contraseña incorrecta', 'error');
+        return;
+      }
+
+      // 1) Comprobar si ESTE dispositivo ya está vinculado a OTRO trabajador distinto (Bloqueo de sesión cruzada)
+      const otherOwner = state.workers.find(w => w.id !== worker.id && w.authorizedDeviceId === THIS_DEVICE_ID);
+      if (otherOwner) {
+        state.incidents.unshift({
+          id: 'inc-' + Date.now(),
+          date: new Date().toISOString(),
+          type: 'SUPLANTACIÓN / MÓVIL COMPARTIDO',
+          workerName: worker.name,
+          workerPhone: worker.phone,
+          deviceOwnerName: otherOwner.name,
+          deviceId: THIS_DEVICE_ID,
+          detail: `${worker.name} intentó iniciar sesión desde el terminal autorizado de ${otherOwner.name}.`
+        });
+        saveState();
+        showBlockedDeviceModal(
+          'Dispositivo vinculado a otro compañero',
+          `Este teléfono pertenece al perfil de <strong>${otherOwner.name}</strong>. No está permitido iniciar sesión con otra cuenta desde el mismo dispositivo.`
+        );
+        return;
+      }
+
+      // 2) Si el trabajador aún no tiene dispositivo autorizado -> vincular este móvil automáticamente
+      if (!worker.authorizedDeviceId) {
+        worker.authorizedDeviceId = THIS_DEVICE_ID;
+        worker.deviceInfo = THIS_DEVICE_INFO;
+        worker.pendingDeviceReset = false;
+        saveState();
+        showToast('Dispositivo vinculado a tu perfil correctamente', 'success');
+      } else if (worker.authorizedDeviceId !== THIS_DEVICE_ID) {
+        // 3) El trabajador tiene OTRO dispositivo autorizado distinto -> bloquear y registrar incidencia
+        state.incidents.unshift({
+          id: 'inc-' + Date.now(),
+          date: new Date().toISOString(),
+          type: 'DISPOSITIVO NO AUTORIZADO',
+          workerName: worker.name,
+          workerPhone: worker.phone,
+          deviceOwnerName: 'Terminal desconocido',
+          deviceId: THIS_DEVICE_ID,
+          detail: `Intento de acceso de ${worker.name} desde terminal no autorizado (${THIS_DEVICE_INFO}).`
+        });
+        saveState();
+        showBlockedDeviceModal(
+          'Terminal no autorizado',
+          `Tu cuenta ya está vinculada a otro teléfono (<strong>${worker.deviceInfo || 'Dispositivo anterior'}</strong>). Si has cambiado o roto tu móvil, solicita desbloqueo al empresario.`,
+          worker.id
+        );
+        return;
+      }
+
+      session.workerId = worker.id;
+      session.view = 'worker';
+      session.workerTab = 'clock';
+      startGeolocationWatch();
+      render();
+    }
+
+    function showBlockedDeviceModal(title, messageHtml, workerIdForRequest = null) {
+      openModal(`
+        <div class="p-6">
+          <div class="w-12 h-12 rounded-full bg-red-100 text-red-600 flex items-center justify-center mb-4">
+            <i data-lucide="shield-alert" class="w-6 h-6"></i>
+          </div>
+          <h3 class="text-lg font-bold text-red-700">${title}</h3>
+          <p class="text-sm text-slate-600 mt-2">${messageHtml}</p>
+          <div class="mt-3 p-2.5 rounded-lg bg-slate-100 text-[11px] font-mono text-slate-600">
+            Incidencia registrada · ID: ${THIS_DEVICE_ID}
+          </div>
+          <div class="mt-5 space-y-2">
+            ${workerIdForRequest ? `
+              <button onclick="requestDeviceReset('${workerIdForRequest}')"
+                class="w-full py-3 rounded-xl bg-amber-500 hover:bg-amber-600 text-slate-950 font-bold text-sm">
+                Solicitar cambio de móvil al empresario
+              </button>
+            ` : ''}
+            <button onclick="closeModal()" class="w-full py-2.5 rounded-xl bg-slate-900 text-white font-semibold text-sm">
+              Entendido
+            </button>
+          </div>
+        </div>
+      `);
+    }
+
+    function requestDeviceReset(workerId) {
+      const w = state.workers.find(x => x.id === workerId);
+      if (w) {
+        w.pendingDeviceReset = true;
+        saveState();
+      }
+      closeModal();
+      showToast('Solicitud enviada. El empresario debe aprobar el cambio.', 'success');
+    }
+
+    // =========================================================================
+    // 5. PANEL DEL EMPLEADO
+    // =========================================================================
+    function renderWorkerDashboard() {
+      const worker = state.workers.find(w => w.id === session.workerId);
+      if (!worker) { session.view = 'home'; return renderHome(); }
+
+      const activeShift = state.shifts.find(s => s.workerId === worker.id && !s.endTime);
+      const assignedWork = state.works.find(w => w.id === worker.workId) || state.works.find(w => w.status === 'active');
+      const dist = (assignedWork && currentGeo.lat != null)
+        ? haversineMeters(currentGeo.lat, currentGeo.lng, assignedWork.lat, assignedWork.lng)
+        : null;
+      const isInsidePerimeter = (assignedWork && dist !== null) ? dist <= assignedWork.radius : false;
+
+      let content = '';
+      if (session.workerTab === 'clock') {
+        let elapsedMs = 0;
+        if (activeShift) {
+          const endRef = activeShift.pausedAt ? new Date(activeShift.pausedAt).getTime() : Date.now();
+          elapsedMs = endRef - new Date(activeShift.startTime).getTime() - (activeShift.accumulatedPauseMs || 0);
+        }
+
+        content = `
+          <div class="space-y-4">
+            <!-- Tarjeta de Obra y GPS -->
+            <div class="bg-white rounded-2xl p-4 border border-slate-200 shadow-xs">
+              <div class="flex items-start justify-between gap-2">
+                <div>
+                  <span class="text-[11px] font-bold uppercase tracking-wider text-slate-400">Obra asignada</span>
+                  <h3 class="font-bold text-slate-900 text-base">${assignedWork ? assignedWork.name : 'Sin obra asignada'}</h3>
+                  <p class="text-xs text-slate-500 mt-0.5">${assignedWork ? assignedWork.address : 'Contacta con administración'}</p>
+                </div>
+                ${assignedWork ? `
+                  <a href="https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(assignedWork.address)}" target="_blank"
+                     class="shrink-0 p-2 rounded-xl bg-blue-50 text-blue-600 hover:bg-blue-100" title="Ver en Google Maps">
+                    <i data-lucide="map-pin" class="w-4 h-4"></i>
+                  </a>
+                ` : ''}
+              </div>
+
+              <div class="mt-3 pt-3 border-t border-slate-100 flex items-center justify-between text-xs">
+                ${currentGeo.error ? `
+                  <span class="text-red-600 font-medium flex items-center gap-1">
+                    <i data-lucide="alert-circle" class="w-3.5 h-3.5"></i> ${currentGeo.error}
+                  </span>
+                  <button onclick="startGeolocationWatch()" class="text-blue-600 font-semibold underline">Reintentar</button>
+                ` : currentGeo.lat == null ? `
+                  <span class="text-amber-600 font-medium flex items-center gap-1">
+                    <i data-lucide="loader" class="w-3.5 h-3.5 animate-spin"></i> Obteniendo señal GPS...
+                  </span>
+                ` : `
+                  <span class="font-semibold ${isInsidePerimeter ? 'text-emerald-600' : 'text-amber-600'} flex items-center gap-1">
+                    <i data-lucide="${isInsidePerimeter ? 'check-circle-2' : 'navigation'}" class="w-3.5 h-3.5"></i>
+                    ${dist !== null ? `A ${dist} m de la obra (máx. ${assignedWork.radius} m)` : 'GPS activo'}
+                  </span>
+                  <span class="text-slate-400">±${currentGeo.accuracy}m</span>
+                `}
+              </div>
+            </div>
+
+            <!-- Cronómetro y Botón Principal -->
+            <div class="bg-white rounded-2xl p-6 border border-slate-200 shadow-xs text-center">
+              <span class="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-bold ${
+                activeShift
+                  ? (activeShift.pausedAt ? 'bg-amber-100 text-amber-800' : 'bg-emerald-100 text-emerald-800')
+                  : 'bg-slate-100 text-slate-600'
+              }">
+                <span class="w-2 h-2 rounded-full ${activeShift ? (activeShift.pausedAt ? 'bg-amber-500' : 'bg-emerald-500 animate-pulse') : 'bg-slate-400'}"></span>
+                ${activeShift ? (activeShift.pausedAt ? 'PAUSADO POR GEOFENCE' : 'EN JORNADA ACTIVA') : 'FUERA DE TURNO'}
+              </span>
+
+              <div id="liveChrono" class="text-4xl font-extrabold text-slate-900 tabular-nums my-4 tracking-tight">
+                ${formatDuration(elapsedMs)}
+              </div>
+
+              ${activeShift ? `
+                <p class="text-xs text-slate-500 mb-5">Entrada registrada a las <strong>${formatTime(activeShift.startTime)}</strong></p>
+                <button onclick="handleClockOut('${activeShift.id}')"
+                  class="w-full py-4 px-6 rounded-2xl bg-red-600 hover:bg-red-700 active:scale-[0.99] text-white font-extrabold text-base shadow-lg shadow-red-600/20 flex items-center justify-center gap-2">
+                  <i data-lucide="square" class="w-5 h-5 fill-current"></i>
+                  FICHAR SALIDA
+                </button>
+              ` : `
+                <p class="text-xs text-slate-500 mb-5">Dispositivo verificado: <span class="font-mono">${THIS_DEVICE_ID}</span></p>
+                <button onclick="handleClockIn()"
+                  class="w-full py-4 px-6 rounded-2xl bg-emerald-600 hover:bg-emerald-700 active:scale-[0.99] text-white font-extrabold text-base shadow-lg shadow-emerald-600/20 flex items-center justify-center gap-2">
+                  <i data-lucide="play" class="w-5 h-5 fill-current"></i>
+                  FICHAR ENTRADA
+                </button>
+              `}
+            </div>
+          </div>
+        `;
+      } else if (session.workerTab === 'history') {
+        const myShifts = state.shifts.filter(s => s.workerId === worker.id).slice().reverse();
+        content = `
+          <div class="bg-white rounded-2xl border border-slate-200 overflow-hidden">
+            <div class="p-4 border-b border-slate-100 font-bold text-sm text-slate-900">Mis últimos fichajes</div>
+            ${myShifts.length === 0 ? `<p class="p-6 text-center text-xs text-slate-400">Aún no tienes fichajes registrados.</p>` : `
+              <div class="divide-y divide-slate-100">
+                ${myShifts.map(s => {
+                  const w = state.works.find(x => x.id === s.workId);
+                  return `
+                    <div class="p-4 flex items-center justify-between text-xs">
+                      <div>
+                        <div class="font-bold text-slate-900">${w ? w.name : 'Obra'}</div>
+                        <div class="text-slate-500 mt-0.5">${formatDate(s.startTime)} · ${formatTime(s.startTime)} - ${s.endTime ? formatTime(s.endTime) : 'En curso'}</div>
+                      </div>
+                      <span class="px-2.5 py-1 rounded-lg font-semibold ${s.endTime ? 'bg-slate-100 text-slate-700' : 'bg-emerald-100 text-emerald-700'}">
+                        ${s.endTime ? formatDuration(new Date(s.endTime) - new Date(s.startTime) - (s.accumulatedPauseMs || 0)) : 'Activo'}
+                      </span>
+                    </div>
+                  `;
+                }).join('')}
+              </div>
+            `}
+          </div>
+        `;
+      } else if (session.workerTab === 'profile') {
+        content = `
+          <div class="space-y-4">
+            <div class="bg-white rounded-2xl p-5 border border-slate-200">
+              <h3 class="font-bold text-slate-900 text-sm">Datos del trabajador</h3>
+              <dl class="mt-3 space-y-2 text-xs">
+                <div class="flex justify-between"><dt class="text-slate-500">Nombre:</dt><dd class="font-semibold">${worker.name}</dd></div>
+                <div class="flex justify-between"><dt class="text-slate-500">Teléfono:</dt><dd class="font-semibold">${worker.phone}</dd></div>
+                <div class="flex justify-between"><dt class="text-slate-500">Categoría:</dt><dd class="font-semibold">${worker.role}</dd></div>
+                <div class="flex justify-between"><dt class="text-slate-500">Móvil vinculado:</dt><dd class="font-mono font-semibold text-emerald-700">${worker.authorizedDeviceId}</dd></div>
+              </dl>
+            </div>
+
+            <div class="bg-white rounded-2xl p-5 border border-slate-200">
+              <h3 class="font-bold text-slate-900 text-sm mb-3">Cambiar mi contraseña</h3>
+              <form onsubmit="handleWorkerChangePassword(event)" class="space-y-3">
+                <input id="wOldPass" type="password" required placeholder="Contraseña actual"
+                  class="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-xs" />
+                <input id="wNewPass" type="password" required minlength="4" placeholder="Nueva contraseña (mín. 4 caracteres)"
+                  class="w-full px-3.5 py-2.5 rounded-xl border border-slate-300 text-xs" />
+                <button type="submit" class="w-full py-2.5 rounded-xl bg-slate-900 text-white font-bold text-xs">
+                  Actualizar Contraseña
+                </button>
+              </form>
+            </div>
+          </div>
+        `;
+      }
+
+      return `
+        <div class="flex-1 flex flex-col max-w-md mx-auto w-full p-4">
+          <div class="flex items-center justify-between mb-4">
+            <div>
+              <div class="text-xs text-slate-500">Hola,</div>
+              <div class="font-extrabold text-slate-900 text-base">${worker.name}</div>
+            </div>
+            <button onclick="logoutWorker()" class="px-3 py-1.5 rounded-xl bg-white border border-slate-200 text-xs font-semibold text-slate-600 hover:text-red-600 flex items-center gap-1.5">
+              <i data-lucide="log-out" class="w-3.5 h-3.5"></i> Salir
+            </button>
+          </div>
+
+          <div class="grid grid-cols-3 gap-1.5 bg-slate-200/70 p-1 rounded-xl mb-4 text-xs font-semibold">
+            <button onclick="session.workerTab='clock'; render();" class="py-2 rounded-lg ${session.workerTab==='clock' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600'}">Fichar</button>
+            <button onclick="session.workerTab='history'; render();" class="py-2 rounded-lg ${session.workerTab==='history' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600'}">Historial</button>
+            <button onclick="session.workerTab='profile'; render();" class="py-2 rounded-lg ${session.workerTab==='profile' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600'}">Mi Perfil</button>
+          </div>
+
+          <div class="flex-1">${content}</div>
+        </div>
+      `;
+    }
+
+    function handleClockIn() {
+      const worker = state.workers.find(w => w.id === session.workerId);
+      if (!worker) return;
+
+      // Verificar dispositivo en cada fichaje
+      if (worker.authorizedDeviceId !== THIS_DEVICE_ID) {
+        showToast('Error: Dispositivo no autorizado para fichar', 'error');
+        return;
+      }
+
+      // Límite: 1 entrada abierta por trabajador y día
+      const today = todayISO();
+      const alreadyOpen = state.shifts.find(s => s.workerId === worker.id && !s.endTime);
+      if (alreadyOpen) {
+        showToast('Ya tienes una entrada abierta sin cerrar', 'error');
+        return;
+      }
+      const alreadyToday = state.shifts.find(s => s.workerId === worker.id && s.date === today && s.endTime);
+      if (alreadyToday) {
+        showToast('Ya has completado tu fichaje de hoy. Contacta con administración si necesitas un segundo turno.', 'error');
+        return;
+      }
+
+      const work = state.works.find(w => w.id === worker.workId) || state.works.find(w => w.status === 'active');
+      if (!work) {
+        showToast('No tienes ninguna obra activa asignada', 'error');
+        return;
+      }
+
+      const dist = currentGeo.lat != null ? haversineMeters(currentGeo.lat, currentGeo.lng, work.lat, work.lng) : null;
+      if (dist !== null && dist > work.radius) {
+        showToast(`Estás fuera del perímetro de la obra (${dist} m / máx ${work.radius} m)`, 'error');
+        return;
+      }
+
+      state.shifts.push({
+        id: 'sh-' + Date.now(),
+        date: today,
+        workerId: worker.id,
+        workId: work.id,
+        startTime: new Date().toISOString(),
+        endTime: null,
+        startCoords: currentGeo.lat ? `${currentGeo.lat.toFixed(5)}, ${currentGeo.lng.toFixed(5)}` : 'Sin GPS',
+        startDistance: dist,
+        deviceId: THIS_DEVICE_ID,
+        manual: false,
+        note: ''
+      });
+      saveState();
+      showToast('Entrada fichada correctamente', 'success');
+      render();
+    }
+
+    function handleClockOut(shiftId) {
+      const shift = state.shifts.find(s => s.id === shiftId);
+      if (!shift) return;
+      const work = state.works.find(w => w.id === shift.workId);
+      const dist = (work && currentGeo.lat != null) ? haversineMeters(currentGeo.lat, currentGeo.lng, work.lat, work.lng) : null;
+
+      shift.endTime = new Date().toISOString();
+      shift.endCoords = currentGeo.lat ? `${currentGeo.lat.toFixed(5)}, ${currentGeo.lng.toFixed(5)}` : 'Sin GPS';
+      shift.endDistance = dist;
+      delete shift.pausedAt;
+      saveState();
+      showToast('Salida fichada correctamente', 'success');
+      render();
+    }
+
+    function handleWorkerChangePassword(e) {
+      e.preventDefault();
+      const worker = state.workers.find(w => w.id === session.workerId);
+      const oldP = document.getElementById('wOldPass').value;
+      const newP = document.getElementById('wNewPass').value;
+      if (worker.password !== oldP) {
+        showToast('La contraseña actual no coincide', 'error');
+        return;
+      }
+      worker.password = newP;
+      saveState();
+      showToast('Contraseña actualizada', 'success');
+      e.target.reset();
+    }
+
+    function logoutWorker() {
+      session.workerId = null;
+      session.view = 'home';
+      render();
+    }
+
+    // =========================================================================
+    // 6. PANEL DEL EMPRESARIO (ADMINISTRACIÓN)
+    // =========================================================================
+    function renderAdminDashboard() {
+      const activeShifts = state.shifts.filter(s => !s.endTime);
+      const pendingResets = state.workers.filter(w => w.pendingDeviceReset);
+
+      let tabBody = '';
+      if (session.adminTab === 'live') {
+        tabBody = `
+          <div class="space-y-4">
+            <!-- KPIs -->
+            <div class="grid grid-cols-2 sm:grid-cols-4 gap-3">
+              <div class="bg-white p-4 rounded-2xl border border-slate-200">
+                <div class="text-xs text-slate-500">En obra ahora</div>
+                <div class="text-2xl font-extrabold text-emerald-600 mt-1">${activeShifts.length}</div>
+              </div>
+              <div class="bg-white p-4 rounded-2xl border border-slate-200">
+                <div class="text-xs text-slate-500">Obras activas</div>
+                <div class="text-2xl font-extrabold text-slate-900 mt-1">${state.works.filter(w => w.status === 'active').length}</div>
+              </div>
+              <div class="bg-white p-4 rounded-2xl border border-slate-200">
+                <div class="text-xs text-slate-500">Plantilla activa</div>
+                <div class="text-2xl font-extrabold text-slate-900 mt-1">${state.workers.filter(w => w.active).length}</div>
+              </div>
+              <div class="bg-white p-4 rounded-2xl border border-slate-200">
+                <div class="text-xs text-slate-500">Incidencias / Cambios</div>
+                <div class="text-2xl font-extrabold ${state.incidents.length + pendingResets.length > 0 ? 'text-red-600' : 'text-slate-900'} mt-1">
+                  ${state.incidents.length + pendingResets.length}
+                </div>
+              </div>
+            </div>
+
+            <!-- Solicitudes de cambio de móvil -->
+            ${pendingResets.length > 0 ? `
+              <div class="bg-amber-50 border border-amber-200 rounded-2xl p-4">
+                <h3 class="text-sm font-bold text-amber-900 flex items-center gap-2">
+                  <i data-lucide="smartphone" class="w-4 h-4"></i> Solicitudes de cambio de dispositivo (${pendingResets.length})
+                </h3>
+                <div class="mt-3 space-y-2">
+                  ${pendingResets.map(w => `
+                    <div class="bg-white p-3 rounded-xl border border-amber-200 flex items-center justify-between text-xs">
+                      <div>
+                        <span class="font-bold text-slate-900">${w.name}</span> (${w.phone})
+                        <div class="text-slate-500">Anterior: ${w.deviceInfo || w.authorizedDeviceId}</div>
+                      </div>
+                      <button onclick="resetWorkerDevice('${w.id}')" class="px-3 py-1.5 rounded-lg bg-amber-500 hover:bg-amber-600 text-slate-950 font-bold">
+                        Aprobar y Desvincular
+                      </button>
+                    </div>
+                  `).join('')}
+                </div>
+              </div>
+            ` : ''}
+
+            <!-- Trabajadores actualmente fichados -->
+            <div class="bg-white rounded-2xl border border-slate-200 overflow-hidden">
+              <div class="p-4 border-b border-slate-100 flex items-center justify-between">
+                <h3 class="font-bold text-sm text-slate-900">Turnos activos en tiempo real</h3>
+                <button onclick="openManualShiftModal()" class="px-3 py-1.5 rounded-lg bg-slate-900 text-white text-xs font-semibold flex items-center gap-1">
+                  <i data-lucide="plus" class="w-3.5 h-3.5"></i> Fichaje manual justificado
+                </button>
+              </div>
+              ${activeShifts.length === 0 ? `<p class="p-6 text-center text-xs text-slate-400">Ningún trabajador con turno abierto ahora mismo.</p>` : `
+                <div class="divide-y divide-slate-100">
+                  ${activeShifts.map(s => {
+                    const worker = state.workers.find(w => w.id === s.workerId);
+                    const work = state.works.find(w => w.id === s.workId);
+                    return `
+                      <div class="p-4 flex flex-wrap items-center justify-between gap-3 text-xs">
+                        <div>
+                          <div class="font-bold text-slate-900 text-sm">${worker ? worker.name : 'Trabajador'}</div>
+                          <div class="text-slate-500">${work ? work.name : 'Obra'} · Entrada: <strong>${formatTime(s.startTime)}</strong> (${s.startDistance != null ? s.startDistance + 'm' : 'GPS'})</div>
+                          ${s.pausedAt ? `<span class="inline-block mt-1 px-2 py-0.5 rounded bg-amber-100 text-amber-800 font-semibold">Pausado por salida de perímetro (${formatTime(s.pausedAt)})</span>` : ''}
+                        </div>
+                        <button onclick="adminCloseShift('${s.id}')" class="px-3 py-1.5 rounded-lg bg-red-50 text-red-700 hover:bg-red-100 font-semibold">
+                          Cerrar turno
+                        </button>
+                      </div>
+                    `;
+                  }).join('')}
+                </div>
+              `}
+            </div>
+
+            <!-- Registro de incidencias de seguridad -->
+            <div class="bg-white rounded-2xl border border-slate-200 overflow-hidden">
+              <div class="p-4 border-b border-slate-100 flex items-center justify-between">
+                <h3 class="font-bold text-sm text-slate-900">Auditoría de incidencias de dispositivo</h3>
+                ${state.incidents.length > 0 ? `<button onclick="clearIncidents()" class="text-xs text-slate-400 hover:text-red-600">Limpiar</button>` : ''}
+              </div>
+              ${state.incidents.length === 0 ? `<p class="p-6 text-center text-xs text-slate-400">Sin incidencias de suplantación o terminales no autorizados.</p>` : `
+                <div class="divide-y divide-slate-100">
+                  ${state.incidents.map(inc => `
+                    <div class="p-4 text-xs flex items-start gap-3">
+                      <span class="p-2 rounded-lg bg-red-100 text-red-600 shrink-0"><i data-lucide="alert-triangle" class="w-4 h-4"></i></span>
+                      <div>
+                        <div class="font-bold text-red-700">${inc.type} · ${formatDate(inc.date)} ${formatTime(inc.date)}</div>
+                        <div class="text-slate-700 mt-0.5">${inc.detail}</div>
+                        <div class="text-slate-400 font-mono mt-0.5">Terminal implicado: ${inc.deviceId}</div>
+                      </div>
+                    </div>
+                  `).join('')}
+                </div>
+              `}
+            </div>
+          </div>
+        `;
+      } else if (session.adminTab === 'workers') {
+        tabBody = `
+          <div class="bg-white rounded-2xl border border-slate-200 overflow-hidden">
+            <div class="p-4 border-b border-slate-100 flex items-center justify-between">
+              <h3 class="font-bold text-sm text-slate-900">Empleados (${state.workers.length})</h3>
+              <button onclick="openWorkerFormModal()" class="px-3.5 py-2 rounded-xl bg-amber-500 hover:bg-amber-600 text-slate-950 font-bold text-xs flex items-center gap-1.5">
+                <i data-lucide="user-plus" class="w-4 h-4"></i> Alta Empleado
+              </button>
+            </div>
+            <div class="divide-y divide-slate-100">
+              ${state.workers.map(w => {
+                const work = state.works.find(x => x.id === w.workId);
+                return `
+                  <div class="p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs">
+                    <div>
+                      <div class="flex items-center gap-2">
+                        <span class="font-bold text-sm text-slate-900">${w.name}</span>
+                        <span class="px-2 py-0.5 rounded-full text-[10px] font-bold ${w.active ? 'bg-emerald-100 text-emerald-700' : 'bg-slate-200 text-slate-600'}">
+                          ${w.active ? 'Activo' : 'Baja'}
+                        </span>
+                      </div>
+                      <div class="text-slate-500 mt-0.5">Tel: <strong>${w.phone}</strong> · ${w.role} · Obra: <strong>${work ? work.name : 'Sin asignar'}</strong></div>
+                      <div class="mt-1 font-mono text-[11px] ${w.authorizedDeviceId ? 'text-blue-600' : 'text-slate-400'}">
+                        ${w.authorizedDeviceId ? `Móvil vinculado: ${w.authorizedDeviceId} (${w.deviceInfo || ''})` : 'Sin dispositivo vinculado (se vinculará al primer login)'}
+                      </div>
+                    </div>
+                    <div class="flex flex-wrap items-center gap-1.5">
+                      ${w.authorizedDeviceId ? `
+                        <button onclick="confirmResetDevice('${w.id}')" class="px-2.5 py-1.5 rounded-lg bg-amber-50 text-amber-800 hover:bg-amber-100 font-semibold">
+                          Reasignar móvil
+                        </button>
+                      ` : ''}
+                      <button onclick="openWorkerFormModal('${w.id}')" class="px-2.5 py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 font-semibold">
+                        Modificar
+                      </button>
+                      <button onclick="confirmDeleteWorker('${w.id}')" class="px-2.5 py-1.5 rounded-lg bg-red-50 hover:bg-red-100 text-red-600 font-semibold">
+                        Eliminar
+                      </button>
+                    </div>
+                  </div>
+                `;
+              }).join('')}
+            </div>
+          </div>
+        `;
+      } else if (session.adminTab === 'works') {
+        const activeWorks = state.works.filter(w => w.status === 'active');
+        const archivedWorks = state.works.filter(w => w.status !== 'active');
+        tabBody = `
+          <div class="space-y-4">
+            <div class="bg-white rounded-2xl border border-slate-200 overflow-hidden">
+              <div class="p-4 border-b border-slate-100 flex items-center justify-between">
+                <h3 class="font-bold text-sm text-slate-900">Obras en curso (${activeWorks.length})</h3>
+                <button onclick="openWorkFormModal()" class="px-3.5 py-2 rounded-xl bg-amber-500 hover:bg-amber-600 text-slate-950 font-bold text-xs flex items-center gap-1.5">
+                  <i data-lucide="plus-circle" class="w-4 h-4"></i> Nueva Obra
+                </button>
+              </div>
+              <div class="divide-y divide-slate-100">
+                ${activeWorks.map(w => {
+                  const assignedCount = state.workers.filter(u => u.workId === w.id && u.active).length;
+                  return `
+                    <div class="p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs">
+                      <div>
+                        <div class="font-bold text-sm text-slate-900">${w.name}</div>
+                        <div class="text-slate-600 mt-0.5 flex items-center gap-1">
+                          <i data-lucide="map-pin" class="w-3.5 h-3.5 text-red-500"></i> ${w.address}
+                        </div>
+                        <div class="text-slate-400 mt-1">Radio permitido: <strong>${w.radius} m</strong> · Empleados asignados: <strong>${assignedCount}</strong></div>
+                      </div>
+                      <div class="flex flex-wrap items-center gap-1.5">
+                        <a href="https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(w.address)}" target="_blank"
+                           class="px-2.5 py-1.5 rounded-lg bg-blue-50 text-blue-700 hover:bg-blue-100 font-semibold">
+                          Google Maps
+                        </a>
+                        <button onclick="openWorkFormModal('${w.id}')" class="px-2.5 py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 font-semibold">
+                          Modificar
+                        </button>
+                        <button onclick="archiveWork('${w.id}')" class="px-2.5 py-1.5 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 font-semibold">
+                          Finalizar obra
+                        </button>
+                        <button onclick="confirmDeleteWork('${w.id}')" class="px-2.5 py-1.5 rounded-lg bg-red-50 hover:bg-red-100 text-red-600 font-semibold">
+                          Eliminar
+                        </button>
+                      </div>
+                    </div>
+                  `;
+                }).join('')}
+              </div>
+            </div>
+
+            <!-- Histórico de obras -->
+            <div class="bg-white rounded-2xl border border-slate-200 overflow-hidden">
+              <div class="p-4 border-b border-slate-100">
+                <h3 class="font-bold text-sm text-slate-900">Histórico de obras finalizadas (${archivedWorks.length})</h3>
+              </div>
+              ${archivedWorks.length === 0 ? `<p class="p-6 text-center text-xs text-slate-400">No hay obras finalizadas en el histórico.</p>` : `
+                <div class="divide-y divide-slate-100">
+                  ${archivedWorks.map(w => `
+                    <div class="p-4 flex items-center justify-between text-xs">
+                      <div>
+                        <div class="font-bold text-slate-700">${w.name}</div>
+                        <div class="text-slate-400">${w.address}</div>
+                      </div>
+                      <div class="flex gap-1.5">
+                        <button onclick="reactivateWork('${w.id}')" class="px-2.5 py-1.5 rounded-lg bg-emerald-50 text-emerald-700 font-semibold">Reactivar</button>
+                        <button onclick="confirmDeleteWork('${w.id}')" class="px-2.5 py-1.5 rounded-lg bg-red-50 text-red-600 font-semibold">Eliminar</button>
+                      </div>
+                    </div>
+                  `).join('')}
+                </div>
+              `}
+            </div>
+          </div>
+        `;
+      } else if (session.adminTab === 'records') {
+        const selectedMonth = window._filterMonth || todayISO().slice(0, 7);
+        const selectedWorker = window._filterWorker || 'all';
+        const filteredShifts = state.shifts.filter(s => {
+          const matchMonth = s.date && s.date.startsWith(selectedMonth);
+          const matchWorker = selectedWorker === 'all' || s.workerId === selectedWorker;
+          return matchMonth && matchWorker;
+        }).slice().reverse();
+
+        tabBody = `
+          <div class="bg-white rounded-2xl border border-slate-200 overflow-hidden">
+            <div class="p-4 border-b border-slate-100 flex flex-wrap items-center justify-between gap-3">
+              <div class="flex flex-wrap items-center gap-2">
+                <input type="month" value="${selectedMonth}" onchange="window._filterMonth=this.value; render();"
+                  class="px-3 py-1.5 rounded-xl border border-slate-300 text-xs font-semibold" />
+                <select onchange="window._filterWorker=this.value; render();" class="px-3 py-1.5 rounded-xl border border-slate-300 text-xs font-semibold">
+                  <option value="all" ${selectedWorker==='all'?'selected':''}>Todos los empleados</option>
+                  ${state.workers.map(w => `<option value="${w.id}" ${selectedWorker===w.id?'selected':''}>${w.name}</option>`).join('')}
+                </select>
+              </div>
+              <div class="flex items-center gap-2">
+                <button onclick="openManualShiftModal()" class="px-3 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-800 font-bold text-xs">
+                  + Fichaje manual
+                </button>
+                <button onclick="exportMonthlyPDF('${selectedMonth}', '${selectedWorker}')"
+                  class="px-3.5 py-2 rounded-xl bg-red-600 hover:bg-red-700 text-white font-bold text-xs flex items-center gap-1.5">
+                  <i data-lucide="file-down" class="w-4 h-4"></i> Exportar PDF
+                </button>
+              </div>
+            </div>
+
+            ${filteredShifts.length === 0 ? `<p class="p-8 text-center text-xs text-slate-400">No hay registros de jornada para el mes seleccionado.</p>` : `
+              <div class="overflow-x-auto">
+                <table class="w-full text-left text-xs">
+                  <thead class="bg-slate-50 text-slate-500 border-b border-slate-200">
+                    <tr>
+                      <th class="p-3">Fecha</th>
+                      <th class="p-3">Trabajador</th>
+                      <th class="p-3">Obra</th>
+                      <th class="p-3">Entrada / Salida</th>
+                      <th class="p-3">Total</th>
+                      <th class="p-3">Auditoría / GPS</th>
+                    </tr>
+                  </thead>
+                  <tbody class="divide-y divide-slate-100">
+                    ${filteredShifts.map(s => {
+                      const worker = state.workers.find(w => w.id === s.workerId);
+                      const work = state.works.find(w => w.id === s.workId);
+                      const totalStr = s.endTime ? formatDuration(new Date(s.endTime) - new Date(s.startTime) - (s.accumulatedPauseMs || 0)) : 'En curso';
+                      return `
+                        <tr>
+                          <td class="p-3 font-medium">${formatDate(s.startTime)}</td>
+                          <td class="p-3 font-bold text-slate-900">${worker ? worker.name : '-'}</td>
+                          <td class="p-3 text-slate-600">${work ? work.name : '-'}</td>
+                          <td class="p-3 tabular-nums">${formatTime(s.startTime)} - ${s.endTime ? formatTime(s.endTime) : '...'}</td>
+                          <td class="p-3 font-bold tabular-nums">${totalStr}</td>
+                          <td class="p-3 text-[11px] text-slate-500">
+                            ${s.manual ? `<span class="px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 font-semibold">Manual: ${s.note}</span>` : `${s.startDistance != null ? s.startDistance + 'm' : 'GPS'} · ${s.deviceId || ''}`}
+                          </td>
+                        </tr>
+                      `;
+                    }).join('')}
+                  </tbody>
+                </table>
+              </div>
+            `}
+          </div>
+        `;
+      } else if (session.adminTab === 'settings') {
+        tabBody = `
+          <div class="grid sm:grid-cols-2 gap-4">
+            <div class="bg-white rounded-2xl p-5 border border-slate-200">
+              <h3 class="font-bold text-sm text-slate-900 mb-3">Datos de Empresa y Avisos WhatsApp</h3>
+              <form onsubmit="handleSaveCompanySettings(event)" class="space-y-3 text-xs">
+                <div>
+                  <label class="block font-semibold text-slate-700 mb-1">Nombre de la empresa</label>
+                  <input id="cfgCompanyName" type="text" value="${state.companyName}" required
+                    class="w-full px-3.5 py-2.5 rounded-xl border border-slate-300" />
+                </div>
+                <div>
+                  <label class="block font-semibold text-slate-700 mb-1">Teléfono WhatsApp del empresario (con prefijo país)</label>
+                  <input id="cfgWhatsapp" type="tel" value="${state.adminWhatsapp}" required placeholder="34600000000"
+                    class="w-full px-3.5 py-2.5 rounded-xl border border-slate-300" />
+                  <p class="text-[11px] text-slate-400 mt-1">Recibirá los avisos directos wa.me cuando un obrero salga del perímetro de obra.</p>
+                </div>
+                <button type="submit" class="w-full py-2.5 rounded-xl bg-slate-900 text-white font-bold">
+                  Guardar Configuración
+                </button>
+              </form>
+            </div>
+
+            <div class="bg-white rounded-2xl p-5 border border-slate-200">
+              <h3 class="font-bold text-sm text-slate-900 mb-3">Cambiar contraseña de Administración</h3>
+              <form onsubmit="handleAdminChangePassword(event)" class="space-y-3 text-xs">
+                <div>
+                  <label class="block font-semibold text-slate-700 mb-1">Contraseña actual</label>
+                  <input id="aOldPass" type="password" required class="w-full px-3.5 py-2.5 rounded-xl border border-slate-300" />
+                </div>
+                <div>
+                  <label class="block font-semibold text-slate-700 mb-1">Nueva contraseña</label>
+                  <input id="aNewPass" type="password" required minlength="4" class="w-full px-3.5 py-2.5 rounded-xl border border-slate-300" />
+                </div>
+                <button type="submit" class="w-full py-2.5 rounded-xl bg-amber-500 text-slate-950 font-bold">
+                  Actualizar Contraseña Admin
+                </button>
+              </form>
+            </div>
+          </div>
+        `;
+      }
+
+      return `
+        <div class="flex-1 max-w-5xl mx-auto w-full p-4">
+          <div class="flex items-center justify-between mb-4">
+            <div>
+              <h1 class="font-extrabold text-lg text-slate-900">Panel de Administración</h1>
+              <p class="text-xs text-slate-500">${state.companyName}</p>
+            </div>
+            <button onclick="session.view='home'; render();" class="px-3.5 py-2 rounded-xl bg-white border border-slate-200 text-xs font-bold text-slate-700 hover:text-red-600 flex items-center gap-1.5">
+              <i data-lucide="log-out" class="w-3.5 h-3.5"></i> Cerrar sesión
+            </button>
+          </div>
+
+          <div class="flex gap-1.5 overflow-x-auto pb-2 mb-4 text-xs font-bold">
+            ${[
+              ['live', 'En Vivo'],
+              ['workers', 'Empleados'],
+              ['works', 'Obras e Histórico'],
+              ['records', 'Registros y PDF'],
+              ['settings', 'Empresa y Clave']
+            ].map(([id, label]) => `
+              <button onclick="session.adminTab='${id}'; render();"
+                class="px-4 py-2.5 rounded-xl whitespace-nowrap transition ${session.adminTab===id ? 'bg-slate-900 text-white shadow' : 'bg-white text-slate-600 border border-slate-200 hover:bg-slate-50'}">
+                ${label}
+              </button>
+            `).join('')}
+          </div>
+
+          ${tabBody}
+        </div>
+      `;
+    }
+
+    // =========================================================================
+    // 7. MODALES CRUD (EMPLEADOS, OBRAS CON MAPS, FICHAJE MANUAL, FIREBASE)
+    // =========================================================================
+    function openWorkerFormModal(workerId = null) {
+      const w = workerId ? state.workers.find(x => x.id === workerId) : null;
+      const activeWorks = state.works.filter(x => x.status === 'active');
+
+      openModal(`
+        <div class="p-6">
+          <h3 class="text-lg font-bold text-slate-900">${w ? 'Modificar Empleado' : 'Alta de Nuevo Empleado'}</h3>
+          <form onsubmit="saveWorkerForm(event, '${workerId || ''}')" class="mt-4 space-y-3 text-xs">
+            <div>
+              <label class="block font-semibold text-slate-700 mb-1">Nombre completo</label>
+              <input id="wfName" type="text" required value="${w ? w.name : ''}" placeholder="Ej: Antonio Ruiz"
+                class="w-full px-3.5 py-2.5 rounded-xl border border-slate-300" />
+            </div>
+            <div>
+              <label class="block font-semibold text-slate-700 mb-1">Teléfono (usuario de acceso)</label>
+              <input id="wfPhone" type="tel" required value="${w ? w.phone : ''}" placeholder="600123456"
+                class="w-full px-3.5 py-2.5 rounded-xl border border-slate-300" />
+            </div>
+            <div>
+              <label class="block font-semibold text-slate-700 mb-1">Categoría / Puesto</label>
+              <input id="wfRole" type="text" required value="${w ? w.role : 'Oficial 1ª'}"
+                class="w-full px-3.5 py-2.5 rounded-xl border border-slate-300" />
+            </div>
+            <div>
+              <label class="block font-semibold text-slate-700 mb-1">Obra asignada</label>
+              <select id="wfWork" class="w-full px-3.5 py-2.5 rounded-xl border border-slate-300">
+                <option value="">-- Sin obra asignada --</option>
+                ${activeWorks.map(work => `<option value="${work.id}" ${w && w.workId===work.id?'selected':''}>${work.name}</option>`).join('')}
+              </select>
+            </div>
+            <div>
+              <label class="block font-semibold text-slate-700 mb-1">Contraseña ${w ? '(dejar igual o resetear)' : '(por defecto: 1234)'}</label>
+              <input id="wfPass" type="text" required value="${w ? w.password : '1234'}"
+                class="w-full px-3.5 py-2.5 rounded-xl border border-slate-300" />
+            </div>
+            <label class="flex items-center gap-2 pt-1">
+              <input id="wfActive" type="checkbox" ${!w || w.active ? 'checked' : ''} class="rounded" />
+              <span class="font-semibold text-slate-700">Empleado activo</span>
+            </label>
+            <div class="pt-3 flex gap-2">
+              <button type="button" onclick="closeModal()" class="flex-1 py-2.5 rounded-xl border border-slate-300 font-semibold">Cancelar</button>
+              <button type="submit" class="flex-1 py-2.5 rounded-xl bg-amber-500 text-slate-950 font-bold">Guardar</button>
+            </div>
+          </form>
+        </div>
+      `);
+    }
+
+    function saveWorkerForm(e, workerId) {
+      e.preventDefault();
+      const name = document.getElementById('wfName').value.trim();
+      const phone = document.getElementById('wfPhone').value.trim().replace(/\s+/g, '');
+      const role = document.getElementById('wfRole').value.trim();
+      const workId = document.getElementById('wfWork').value;
+      const password = document.getElementById('wfPass').value;
+      const active = document.getElementById('wfActive').checked;
+
+      if (workerId) {
+        const w = state.workers.find(x => x.id === workerId);
+        Object.assign(w, { name, phone, role, workId, password, active });
+      } else {
+        if (state.workers.some(x => x.phone === phone)) {
+          showToast('Ya existe un empleado con ese teléfono', 'error');
+          return;
+        }
+        state.workers.push({
+          id: 'u-' + Date.now(),
+          name, phone, role, workId, password, active,
+          authorizedDeviceId: null,
+          deviceInfo: null,
+          pendingDeviceReset: false
+        });
+      }
+      saveState();
+      closeModal();
+      showToast(workerId ? 'Empleado actualizado' : 'Empleado dado de alta (clave inicial: ' + password + ')', 'success');
+      render();
+    }
+
+    function confirmDeleteWorker(workerId) {
+      const w = state.workers.find(x => x.id === workerId);
+      openModal(`
+        <div class="p-6">
+          <h3 class="text-lg font-bold text-red-600">¿Eliminar empleado?</h3>
+          <p class="text-sm text-slate-600 mt-2">Vas a eliminar a <strong>${w.name}</strong> (${w.phone}). Esta acción requiere confirmación.</p>
+          <div class="mt-5 flex gap-2 text-xs">
+            <button onclick="closeModal()" class="flex-1 py-2.5 rounded-xl border border-slate-300 font-semibold">Cancelar</button>
+            <button onclick="deleteWorker('${workerId}')" class="flex-1 py-2.5 rounded-xl bg-red-600 text-white font-bold">Sí, eliminar</button>
+          </div>
+        </div>
+      `);
+    }
+
+    function deleteWorker(workerId) {
+      state.workers = state.workers.filter(x => x.id !== workerId);
+      saveState();
+      closeModal();
+      showToast('Empleado eliminado', 'info');
+      render();
+    }
+
+    function confirmResetDevice(workerId) {
+      const w = state.workers.find(x => x.id === workerId);
+      openModal(`
+        <div class="p-6">
+          <h3 class="text-lg font-bold text-slate-900">Reasignar / Desbloquear móvil</h3>
+          <p class="text-sm text-slate-600 mt-2">
+            Se desvinculará el terminal actual de <strong>${w.name}</strong>. El próximo teléfono desde el que inicie sesión quedará autorizado automáticamente.
+          </p>
+          <div class="mt-5 flex gap-2 text-xs">
+            <button onclick="closeModal()" class="flex-1 py-2.5 rounded-xl border border-slate-300 font-semibold">Cancelar</button>
+            <button onclick="resetWorkerDevice('${workerId}')" class="flex-1 py-2.5 rounded-xl bg-amber-500 text-slate-950 font-bold">Desvincular ahora</button>
+          </div>
+        </div>
+      `);
+    }
+
+    function resetWorkerDevice(workerId) {
+      const w = state.workers.find(x => x.id === workerId);
+      if (w) {
+        w.authorizedDeviceId = null;
+        w.deviceInfo = null;
+        w.pendingDeviceReset = false;
+        saveState();
+      }
+      closeModal();
+      showToast('Dispositivo desvinculado. Listo para nuevo terminal.', 'success');
+      render();
+    }
+
+    // --- ALTA / EDICIÓN DE OBRA CON CALLE + GOOGLE MAPS (SIN METER COORDENADAS A MANO) ---
+    function openWorkFormModal(workId = null) {
+      startGeolocationWatch();
+      const w = workId ? state.works.find(x => x.id === workId) : null;
+      window._tempWorkLat = w ? w.lat : null;
+      window._tempWorkLng = w ? w.lng : null;
+
+      openModal(`
+        <div class="p-6">
+          <h3 class="text-lg font-bold text-slate-900">${w ? 'Modificar Obra' : 'Nueva Obra'}</h3>
+          <form onsubmit="saveWorkForm(event, '${workId || ''}')" class="mt-4 space-y-3 text-xs">
+            <div>
+              <label class="block font-semibold text-slate-700 mb-1">Nombre de la obra</label>
+              <input id="wkName" type="text" required value="${w ? w.name : ''}" placeholder="Ej: Edificio Mirador Norte"
+                class="w-full px-3.5 py-2.5 rounded-xl border border-slate-300" />
+            </div>
+            <div>
+              <label class="block font-semibold text-slate-700 mb-1">Calle y número (dirección)</label>
+              <div class="flex gap-1.5">
+                <input id="wkAddress" type="text" required value="${w ? w.address : ''}" placeholder="Ej: Calle Alcalá 120, Madrid"
+                  class="flex-1 px-3.5 py-2.5 rounded-xl border border-slate-300" />
+                <button type="button" onclick="confirmAddressOnMaps()"
+                  class="px-3 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-bold shrink-0 flex items-center gap-1" title="Abrir en Google Maps y geocodificar">
+                  <i data-lucide="map-pin" class="w-4 h-4"></i> Maps
+                </button>
+              </div>
+              <p id="wkGeoStatus" class="text-[11px] mt-1 ${w && w.lat ? 'text-emerald-600 font-semibold' : 'text-slate-500'}">
+                ${w && w.lat ? 'Ubicación verificada para geofence.' : 'Pulsa "Maps" para confirmar la calle o captura tu ubicación actual si estás en la obra.'}
+              </p>
+            </div>
+            <div>
+              <button type="button" onclick="useCurrentGpsForWork()"
+                class="w-full py-2 px-3 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 font-semibold flex items-center justify-center gap-1.5">
+                <i data-lucide="crosshair" class="w-3.5 h-3.5"></i> Usar mi ubicación GPS actual (estoy en la obra)
+              </button>
+            </div>
+            <div>
+              <label class="block font-semibold text-slate-700 mb-1">Radio permitido de geofence (metros)</label>
+              <input id="wkRadius" type="number" min="30" max="2000" required value="${w ? w.radius : 150}"
+                class="w-full px-3.5 py-2.5 rounded-xl border border-slate-300" />
+            </div>
+            <div class="pt-3 flex gap-2">
+              <button type="button" onclick="closeModal()" class="flex-1 py-2.5 rounded-xl border border-slate-300 font-semibold">Cancelar</button>
+              <button type="submit" class="flex-1 py-2.5 rounded-xl bg-amber-500 text-slate-950 font-bold">Guardar Obra</button>
+            </div>
+          </form>
+        </div>
+      `);
+    }
+
+    async function confirmAddressOnMaps() {
+      const addr = document.getElementById('wkAddress').value.trim();
+      if (!addr) {
+        showToast('Escribe primero el nombre de la calle', 'error');
+        return;
+      }
+      // Abrir Google Maps para confirmación visual inmediata
+      window.open(`https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(addr)}`, '_blank');
+
+      // Geocodificación automática gratuita en segundo plano (Nominatim OSM) para tener el punto geofence sin pedir coordenadas al usuario
+      const statusEl = document.getElementById('wkGeoStatus');
+      statusEl.textContent = 'Localizando dirección automáticamente...';
+      try {
+        const res = await fetch(`https://nominatim.openstreetmap.org/search?format=json&limit=1&q=${encodeURIComponent(addr)}`);
+        const data = await res.json();
+        if (data && data[0]) {
+          window._tempWorkLat = parseFloat(data[0].lat);
+          window._tempWorkLng = parseFloat(data[0].lon);
+          statusEl.className = 'text-[11px] mt-1 text-emerald-600 font-semibold';
+          statusEl.textContent = 'Dirección confirmada y perímetro GPS listo.';
+        } else {
+          statusEl.textContent = 'Abierto en Google Maps. Si no se ubica automáticamente, pulsa "Usar mi ubicación GPS actual".';
+        }
+      } catch (e) {
+        statusEl.textContent = 'Confirmado en Google Maps.';
+      }
+    }
+
+    function useCurrentGpsForWork() {
+      if (currentGeo.lat == null) {
+        startGeolocationWatch();
+        showToast('Esperando autorización/señal GPS del dispositivo...', 'info');
+        return;
+      }
+      window._tempWorkLat = currentGeo.lat;
+      window._tempWorkLng = currentGeo.lng;
+      const statusEl = document.getElementById('wkGeoStatus');
+      statusEl.className = 'text-[11px] mt-1 text-emerald-600 font-semibold';
+      statusEl.textContent = 'Ubicación actual del dispositivo capturada correctamente.';
+    }
+
+    function saveWorkForm(e, workId) {
+      e.preventDefault();
+      const name = document.getElementById('wkName').value.trim();
+      const address = document.getElementById('wkAddress').value.trim();
+      const radius = parseInt(document.getElementById('wkRadius').value, 10) || 150;
+      const lat = window._tempWorkLat ?? currentGeo.lat ?? 40.4168;
+      const lng = window._tempWorkLng ?? currentGeo.lng ?? -3.7038;
+
+      if (workId) {
+        const w = state.works.find(x => x.id === workId);
+        Object.assign(w, { name, address, radius, lat, lng });
+      } else {
+        state.works.push({
+          id: 'w-' + Date.now(),
+          name, address, radius, lat, lng,
+          status: 'active',
+          createdAt: todayISO()
+        });
+      }
+      saveState();
+      closeModal();
+      showToast(workId ? 'Obra actualizada' : 'Obra creada correctamente', 'success');
+      render();
+    }
+
+    function archiveWork(workId) {
+      const w = state.works.find(x => x.id === workId);
+      if (w) { w.status = 'archived'; saveState(); render(); }
+    }
+
+    function reactivateWork(workId) {
+      const w = state.works.find(x => x.id === workId);
+      if (w) { w.status = 'active'; saveState(); render(); }
+    }
+
+    function confirmDeleteWork(workId) {
+      const w = state.works.find(x => x.id === workId);
+      openModal(`
+        <div class="p-6">
+          <h3 class="text-lg font-bold text-red-600">¿Eliminar obra?</h3>
+          <p class="text-sm text-slate-600 mt-2">Vas a eliminar <strong>${w.name}</strong> (${w.address}). Esta acción requiere confirmación.</p>
+          <div class="mt-5 flex gap-2 text-xs">
+            <button onclick="closeModal()" class="flex-1 py-2.5 rounded-xl border border-slate-300 font-semibold">Cancelar</button>
+            <button onclick="deleteWork('${workId}')" class="flex-1 py-2.5 rounded-xl bg-red-600 text-white font-bold">Sí, eliminar</button>
+          </div>
+        </div>
+      `);
+    }
+
+    function deleteWork(workId) {
+      state.works = state.works.filter(x => x.id !== workId);
+      saveState();
+      closeModal();
+      showToast('Obra eliminada', 'info');
+      render();
+    }
+
+    // --- FICHAJE MANUAL JUSTIFICADO POR EL EMPRESARIO ---
+    function openManualShiftModal() {
+      openModal(`
+        <div class="p-6">
+          <h3 class="text-lg font-bold text-slate-900">Fichaje Manual Justificado</h3>
+          <p class="text-xs text-slate-500 mt-1">Para incidencias de terminal roto, olvido justificado o alta de jornada por el empresario.</p>
+          <form onsubmit="saveManualShift(event)" class="mt-4 space-y-3 text-xs">
+            <div>
+              <label class="block font-semibold text-slate-700 mb-1">Empleado</label>
+              <select id="msWorker" required class="w-full px-3.5 py-2.5 rounded-xl border border-slate-300">
+                ${state.workers.map(w => `<option value="${w.id}">${w.name}</option>`).join('')}
+              </select>
+            </div>
+            <div>
+              <label class="block font-semibold text-slate-700 mb-1">Obra</label>
+              <select id="msWork" required class="w-full px-3.5 py-2.5 rounded-xl border border-slate-300">
+                ${state.works.map(w => `<option value="${w.id}">${w.name}</option>`).join('')}
+              </select>
+            </div>
+            <div>
+              <label class="block font-semibold text-slate-700 mb-1">Fecha</label>
+              <input id="msDate" type="date" required value="${todayISO()}" class="w-full px-3.5 py-2.5 rounded-xl border border-slate-300" />
+            </div>
+            <div class="grid grid-cols-2 gap-2">
+              <div>
+                <label class="block font-semibold text-slate-700 mb-1">Hora entrada</label>
+                <input id="msStart" type="time" required value="08:00" class="w-full px-3.5 py-2.5 rounded-xl border border-slate-300" />
+              </div>
+              <div>
+                <label class="block font-semibold text-slate-700 mb-1">Hora salida</label>
+                <input id="msEnd" type="time" required value="17:00" class="w-full px-3.5 py-2.5 rounded-xl border border-slate-300" />
+              </div>
+            </div>
+            <div>
+              <label class="block font-semibold text-slate-700 mb-1">Motivo de justificación</label>
+              <input id="msNote" type="text" required placeholder="Ej: Rotura de móvil / sin cobertura en sótano"
+                class="w-full px-3.5 py-2.5 rounded-xl border border-slate-300" />
+            </div>
+            <div class="pt-3 flex gap-2">
+              <button type="button" onclick="closeModal()" class="flex-1 py-2.5 rounded-xl border border-slate-300 font-semibold">Cancelar</button>
+              <button type="submit" class="flex-1 py-2.5 rounded-xl bg-slate-900 text-white font-bold">Registrar Fichaje</button>
+            </div>
+          </form>
+        </div>
+      `);
+    }
+
+    function saveManualShift(e) {
+      e.preventDefault();
+      const workerId = document.getElementById('msWorker').value;
+      const workId = document.getElementById('msWork').value;
+      const date = document.getElementById('msDate').value;
+      const start = document.getElementById('msStart').value;
+      const end = document.getElementById('msEnd').value;
+      const note = document.getElementById('msNote').value.trim();
+
+      state.shifts.push({
+        id: 'sh-' + Date.now(),
+        date,
+        workerId,
+        workId,
+        startTime: new Date(`${date}T${start}:00`).toISOString(),
+        endTime: new Date(`${date}T${end}:00`).toISOString(),
+        manual: true,
+        note,
+        deviceId: 'ADMIN-MANUAL'
+      });
+      saveState();
+      closeModal();
+      showToast('Fichaje manual registrado en auditoría', 'success');
+      render();
+    }
+
+    function adminCloseShift(shiftId) {
+      const s = state.shifts.find(x => x.id === shiftId);
+      if (s) {
+        s.endTime = new Date().toISOString();
+        s.note = (s.note ? s.note + ' · ' : '') + 'Cerrado por administración';
+        delete s.pausedAt;
+        saveState();
+        showToast('Turno cerrado', 'info');
+        render();
+      }
+    }
+
+    function clearIncidents() {
+      state.incidents = [];
+      saveState();
+      render();
+    }
+
+    function handleSaveCompanySettings(e) {
+      e.preventDefault();
+      state.companyName = document.getElementById('cfgCompanyName').value.trim();
+      state.adminWhatsapp = document.getElementById('cfgWhatsapp').value.trim();
+      saveState();
+      showToast('Configuración guardada', 'success');
+      render();
+    }
+
+    function handleAdminChangePassword(e) {
+      e.preventDefault();
+      const oldP = document.getElementById('aOldPass').value;
+      const newP = document.getElementById('aNewPass').value;
+      if (oldP !== state.adminPassword) {
+        showToast('Contraseña actual incorrecta', 'error');
+        return;
+      }
+      state.adminPassword = newP;
+      saveState();
+      showToast('Contraseña de administrador actualizada', 'success');
+      e.target.reset();
+    }
+
+    // --- EXPORTACIÓN A PDF DE LOS MESES SELECCIONADOS ---
+    function exportMonthlyPDF(monthStr, workerFilter) {
+      const { jsPDF } = window.jspdf;
+      const doc = new jsPDF();
+
+      const rows = state.shifts
+        .filter(s => s.date && s.date.startsWith(monthStr) && (workerFilter === 'all' || s.workerId === workerFilter))
+        .map(s => {
+          const worker = state.workers.find(w => w.id === s.workerId);
+          const work = state.works.find(w => w.id === s.workId);
+          const dur = s.endTime ? formatDuration(new Date(s.endTime) - new Date(s.startTime) - (s.accumulatedPauseMs || 0)) : 'Abierto';
+          return [
+            formatDate(s.startTime),
+            worker ? worker.name : '-',
+            work ? work.name : '-',
+            formatTime(s.startTime),
+            s.endTime ? formatTime(s.endTime) : '-',
+            dur,
+            s.manual ? `Manual: ${s.note}` : (s.deviceId || '')
+          ];
+        });
+
+      doc.setFontSize(15);
+      doc.text(`${state.companyName} — Registro Horario`, 14, 18);
+      doc.setFontSize(10);
+      doc.setTextColor(100);
+      doc.text(`Periodo: ${monthStr} · Generado: ${new Date().toLocaleString('es-ES')}`, 14, 25);
+
+      doc.autoTable({
+        startY: 32,
+        head: [['Fecha', 'Trabajador', 'Obra', 'Entrada', 'Salida', 'Horas', 'Auditoría']],
+        body: rows.length ? rows : [['-', 'Sin registros en este periodo', '-', '-', '-', '-', '-']],
+        styles: { fontSize: 8 },
+        headStyles: { fillColor: [15, 23, 42] }
+      });
+
+      doc.save(`Control_Horario_${monthStr}.pdf`);
+      showToast('PDF descargado correctamente', 'success');
+    }
+
+    // --- MODAL CONFIGURACIÓN FIREBASE ---
+    function openFirebaseModal() {
+      const saved = localStorage.getItem(FB_CONFIG_KEY) || '';
+      openModal(`
+        <div class="p-6">
+          <h3 class="text-lg font-bold text-slate-900">Conectar Firebase Firestore</h3>
+          <p class="text-xs text-slate-500 mt-1">Pega el objeto JSON de configuración de tu proyecto Firebase para sincronizar entre todos los móviles en tiempo real.</p>
+          <textarea id="fbJsonInput" rows="6" placeholder='{"apiKey":"...","authDomain":"...","projectId":"..."}'
+            class="w-full mt-3 p-3 rounded-xl border border-slate-300 font-mono text-xs">${saved}</textarea>
+          <div class="mt-4 flex gap-2 text-xs">
+            <button onclick="closeModal()" class="flex-1 py-2.5 rounded-xl border border-slate-300 font-semibold">Cerrar</button>
+            <button onclick="saveFirebaseConfig()" class="flex-1 py-2.5 rounded-xl bg-slate-900 text-white font-bold">Guardar y Conectar</button>
+          </div>
+        </div>
+      `);
+    }
+
+    function saveFirebaseConfig() {
+      const val = document.getElementById('fbJsonInput').value.trim();
+      if (!val) {
+        localStorage.removeItem(FB_CONFIG_KEY);
+        location.reload();
+        return;
+      }
+      try {
+        JSON.parse(val);
+        localStorage.setItem(FB_CONFIG_KEY, val);
+        location.reload();
+      } catch (e) {
+        showToast('JSON de Firebase inválido', 'error');
+      }
+    }
+
+    // =========================================================================
+    // 8. ARRANQUE
+    // =========================================================================
+    initFirebaseFromStorage();
+    render();
+
+    // Actualizar reloj cada segundo cuando hay turno activo
+    chronoInterval = setInterval(() => {
+      if (session.view === 'worker' && session.workerTab === 'clock' && session.workerId) {
+        const activeShift = state.shifts.find(s => s.workerId === session.workerId && !s.endTime);
+        const el = document.getElementById('liveChrono');
+        if (activeShift && el) {
+          const endRef = activeShift.pausedAt ? new Date(activeShift.pausedAt).getTime() : Date.now();
+          const ms = endRef - new Date(activeShift.startTime).getTime() - (activeShift.accumulatedPauseMs || 0);
+          el.textContent = formatDuration(ms);
+        }
+      }
+    }, 1000);
+  </script>
+</body>
+</html>
